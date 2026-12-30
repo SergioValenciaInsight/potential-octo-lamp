@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+
+concurrency:
+  group: start-exercise-${{ github.repository }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -12,21 +17,119 @@ permissions:
 
 env:
   STEP_1_FILE: ".github/steps/1-step.md"
+  EXERCISE_TITLE: "Getting Started with GitHub Copilot"
+  INTRO_MESSAGE: "Welcome to the exciting world of GitHub Copilot! 🚀 In this exercise, you'll unlock the potential of this AI-powered coding assistant to accelerate your development process. Let's dive in and have some fun exploring the future of coding together! 💻✨"
 
 jobs:
   start_exercise:
     if: |
-      !github.event.repository.is_template
+      !github.event.repository.is_template && github.ref == 'refs/heads/main'
     name: Start Exercise
-    uses: skills/exercise-toolkit/.github/workflows/start-exercise.yml@v0.8.1
-    with:
-      exercise-title: "Getting Started with GitHub Copilot"
-      intro-message: "Welcome to the exciting world of GitHub Copilot! 🚀 In this exercise, you'll unlock the potential of this AI-powered coding assistant to accelerate your development process. Let's dive in and have some fun exploring the future of coding together! 💻✨"
+    runs-on: ubuntu-latest
+    outputs:
+      issue-number: ${{ steps.exercise-issue.outputs.issue-number }}
+      initialized: ${{ steps.exercise-issue.outputs.initialized }}
+    steps:
+      - name: Checkout current main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Get response templates
+        uses: actions/checkout@v6
+        with:
+          repository: skills/exercise-toolkit
+          path: exercise-toolkit
+          ref: v0.8.1
+
+      - name: Prepare exercise image links
+        id: template-repo
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { data: repo } = await github.rest.repos.get(context.repo);
+            if (!repo.template_repository) return;
+            core.setOutput('bug-report-url', `https://github.com/${repo.template_repository.full_name}/issues`);
+            const fs = require('fs');
+            const files = await (await glob.create('.github/steps/*.md')).glob();
+            for (const file of files) {
+              const content = fs.readFileSync(file, 'utf8');
+              const imageRoot = `https://github.com/${context.repo.owner}/${context.repo.repo}/blob/main/.github/images/`;
+              fs.writeFileSync(file, content.replace(/\.\.\/images\/([^\s)"']+)/g, `${imageRoot}$1?raw=true`));
+            }
+
+      - name: Build welcome message
+        id: welcome
+        uses: skills/action-text-variables@v3
+        with:
+          template-file: exercise-toolkit/markdown-templates/step-feedback/welcome.md
+          template-vars: |
+            title: ${{ env.EXERCISE_TITLE }}
+            login: ${{ github.actor }}
+            intro_message: ${{ env.INTRO_MESSAGE }}
+            bug_report_url: ${{ steps.template-repo.outputs.bug-report-url }}
+
+      - name: Find or create exercise issue
+        id: exercise-issue
+        uses: actions/github-script@v8
+        env:
+          ISSUE_BODY: ${{ steps.welcome.outputs.updated-text }}
+        with:
+          script: |
+            const title = `Exercise: ${process.env.EXERCISE_TITLE}`;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              ...context.repo, state: 'open', per_page: 100
+            });
+            let issue = issues.find(item => !item.pull_request && item.title === title && item.user.login === 'github-actions[bot]');
+            if (!issue) {
+              ({ data: issue } = await github.rest.issues.create({
+                ...context.repo, title, body: process.env.ISSUE_BODY
+              }));
+            }
+            core.setOutput('issue-number', issue.number);
+            core.setOutput('issue-url', issue.html_url);
+            core.setOutput('initialized', (issue.body || '').includes('<!-- exercise-setup-complete -->'));
+
+      - name: Disable later exercise workflows
+        if: steps.exercise-issue.outputs.initialized != 'true'
+        run: |
+          for workflow in .github/workflows/[1-9]*.yml; do
+            gh workflow disable "$(basename "$workflow")"
+          done
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build exercise README
+        id: readme
+        uses: skills/action-text-variables@v3
+        with:
+          template-file: exercise-toolkit/markdown-templates/readme/exercise-started.md
+          template-vars: |
+            title: ${{ env.EXERCISE_TITLE }}
+            login: ${{ github.actor }}
+            issue_url: ${{ steps.exercise-issue.outputs.issue-url }}
+
+      - name: Commit exercise setup
+        if: steps.exercise-issue.outputs.initialized != 'true'
+        env:
+          README_TEXT: ${{ steps.readme.outputs.updated-text }}
+        run: |
+          printf '%s\n' "$README_TEXT" > README.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md .github/steps/*.md
+          if ! git diff --cached --quiet; then
+            git commit -m "Start exercise"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
 
   post_next_step_content:
     name: Post next step content
     runs-on: ubuntu-latest
     needs: [start_exercise]
+    if: needs.start_exercise.outputs.initialized != 'true'
     env:
       ISSUE_NUMBER: ${{ needs.start_exercise.outputs.issue-number }}
       ISSUE_REPOSITORY: ${{ github.repository }}
@@ -44,7 +147,27 @@ jobs:
           path: exercise-toolkit
           ref: v0.8.1
 
+      - name: Check existing setup comments
+        id: comments
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: Number(process.env.ISSUE_NUMBER), per_page: 100
+            });
+            for (const kind of ['step', 'watching']) {
+              const marker = `<!-- exercise-setup-${kind} -->`;
+              core.setOutput(kind, comments.some(comment =>
+                comment.user.login === 'github-actions[bot]' && comment.body.includes(marker)));
+            }
+
+      - name: Mark setup comments
+        run: |
+          printf '\n<!-- exercise-setup-step -->\n' >> "$STEP_1_FILE"
+          printf '\n<!-- exercise-setup-watching -->\n' >> exercise-toolkit/markdown-templates/step-feedback/watching-for-progress.md
+
       - name: Create comment - add step content
+        if: steps.comments.outputs.step != 'true'
         uses: GrantBirki/comment@v2.1.1
         with:
           repository: ${{ env.ISSUE_REPOSITORY }}
@@ -55,6 +178,7 @@ jobs:
             full_repo_name: ${{ github.repository }}
 
       - name: Create comment - watching for progress
+        if: steps.comments.outputs.watching != 'true'
         uses: GrantBirki/comment@v2.1.1
         with:
           repository: ${{ env.ISSUE_REPOSITORY }}
@@ -64,5 +188,23 @@ jobs:
       - name: Enable next step workflow
         run: |
           gh workflow enable "Step 1"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mark setup complete
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const issue_number = Number(process.env.ISSUE_NUMBER);
+            const { data: issue } = await github.rest.issues.get({ ...context.repo, issue_number });
+            const marker = '<!-- exercise-setup-complete -->';
+            if (!(issue.body || '').includes(marker)) {
+              await github.rest.issues.update({
+                ...context.repo, issue_number, body: `${issue.body || ''}\n\n${marker}`
+              });
+            }
+
+      - name: Disable startup workflow
+        run: gh workflow disable "Step 0"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
